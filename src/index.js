@@ -4,6 +4,7 @@
 //  + پنل ادمین کامل با صفحه‌بندی
 //  + Cron انقضای خودکار بازی‌ها
 //  + امنیت Webhook با Secret Token
+//  + پشتیبانی کامل کیف پول و پرداخت بله (sendInvoice + pre_checkout_query + successful_payment)
 //  Cloudflare Workers + D1
 // ============================================================
 
@@ -25,16 +26,25 @@ const USERS_PAGE_SIZE = 10;                  // اندازه صفحه کاربر
 // ============================================================
 async function baleRequest(env, method, payload = {}) {
   const base = env.BALE_API_BASE || BALE_API_DEFAULT;
-  const url = `${base}/bot${env.BALE_TOKEN}/${method}`;
+  const token = env.BALE_TOKEN;
+  if (!token) {
+    console.error("BALE_TOKEN is missing in env!");
+    return { ok: false, description: "BALE_TOKEN missing" };
+  }
+  const url = `${base}/bot${token}/${method}`;
   try {
     const res = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    return await res.json();
+    const data = await res.json();
+    if (!data.ok) {
+      console.warn(`Bale API ${method} failed:`, data.error_code, data.description);
+    }
+    return data;
   } catch (e) {
-    console.error(`baleRequest(${method}) failed:`, e?.message || e);
+    console.error(`baleRequest(${method}) network error:`, e?.message || e);
     return { ok: false, error: e?.message || "network" };
   }
 }
@@ -46,7 +56,6 @@ async function sendMessage(env, chatId, text, replyMarkup = null) {
   return baleRequest(env, "sendMessage", payload);
 }
 
-// editMessageText ممکن است خطای "message is not modified" بدهد — نادیده بگیر
 async function safeEditMessage(env, chatId, messageId, text, replyMarkup = null) {
   if (!chatId || !messageId) return { ok: false };
   const payload = {
@@ -80,6 +89,10 @@ async function answerCallback(env, callbackId, text = "") {
 async function askDeepSeek(env, prompt, systemPrompt) {
   try {
     const base = env.DEEPSEEK_API_BASE || DEEPSEEK_API_DEFAULT;
+    if (!env.DEEPSEEK_KEY) {
+      console.error("DEEPSEEK_KEY is missing!");
+      return "کلید هوش مصنوعی تنظیم نشده است.";
+    }
     const res = await fetch(`${base}/chat/completions`, {
       method: "POST",
       headers: {
@@ -126,7 +139,7 @@ async function getUser(db, userId) {
       .bind(userId)
       .first();
   } catch (e) {
-    console.error("getUser error:", e?.message || e);
+    console.error("getUser DB error:", e?.message || e);
     return null;
   }
 }
@@ -155,7 +168,6 @@ async function addTokens(db, userId, tokens) {
     .run();
 }
 
-// رفع باگ ۳: اگر کاربر ثبت‌نام نکرده باشد UPDATE بی‌اثر است
 async function setUserState(db, userId, state, data = null) {
   try {
     await db
@@ -244,7 +256,6 @@ async function startGame(db, userId) {
           "شما یک بازی فعال دارید. ابتدا آن را تمام کنید یا صبر کنید تا منقضی شود.",
       };
     }
-    // بازی قبلی منقضی شده
     await db
       .prepare("UPDATE games SET status = 'expired' WHERE id = ?")
       .bind(existing.id)
@@ -299,13 +310,11 @@ async function handleMessage(env, db, msg) {
   const text = (msg.text || "").trim();
   const isAdmin = env.ADMIN_USER_ID && userId === String(env.ADMIN_USER_ID);
 
-  // ---- دستورات ادمین (حتی قبل از ثبت‌نام) ----
   if (isAdmin && text.startsWith("/admin")) {
     await handleAdmin(env, db, chatId, text);
     return;
   }
 
-  // ---- /start ----
   if (text === "/start") {
     const user = await getUser(db, userId);
     if (!user || !user.phone) {
@@ -328,7 +337,6 @@ async function handleMessage(env, db, msg) {
     return;
   }
 
-  // ---- /cancel ----
   if (text === "/cancel") {
     await setUserState(db, userId, null, null);
     await sendMessage(env, chatId, "✅ عملیات لغو شد.");
@@ -337,7 +345,6 @@ async function handleMessage(env, db, msg) {
     return;
   }
 
-  // ---- بررسی ثبت‌نام ----
   const user = await getUser(db, userId);
   if (!user || !user.phone) {
     const parts = text.split(/\s+/).filter(Boolean);
@@ -378,7 +385,6 @@ async function handleMessage(env, db, msg) {
     return;
   }
 
-  // ---- مدیریت وضعیت‌های خاص ----
   if (user.state === "awaiting_iban") {
     const iban = text.replace(/\s+/g, "").toUpperCase();
     if (!/^IR\d{24}$/.test(iban)) {
@@ -390,6 +396,11 @@ async function handleMessage(env, db, msg) {
       return;
     }
     const tokensToWithdraw = user.tokens;
+    if (tokensToWithdraw < MIN_WITHDRAW_TOKENS) {
+      await setUserState(db, userId, null, null);
+      await sendMessage(env, chatId, "⚠️ موجودی توکن شما برای برداشت کافی نیست.");
+      return;
+    }
     const amount = tokensToWithdraw * TOKEN_TO_IRR;
     await db
       .prepare(
@@ -415,17 +426,19 @@ async function handleMessage(env, db, msg) {
     );
 
     try {
-      await sendMessage(
-        env,
-        env.ADMIN_USER_ID,
-        `🔔 <b>درخواست برداشت جدید</b>\n\n` +
-          `👤 کاربر: ${user.first_name} ${user.last_name}\n` +
-          `🆔 آیدی: <code>${userId}</code>\n` +
-          `📞 شماره: ${user.phone}\n` +
-          `🪙 توکن: ${tokensToWithdraw}\n` +
-          `💵 مبلغ: ${amount.toLocaleString()} ریال\n` +
-          `🏦 شبا: <code>${iban}</code>`
-      );
+      if (env.ADMIN_USER_ID) {
+        await sendMessage(
+          env,
+          env.ADMIN_USER_ID,
+          `🔔 <b>درخواست برداشت جدید</b>\n\n` +
+            `👤 کاربر: ${user.first_name} ${user.last_name}\n` +
+            `🆔 آیدی: <code>${userId}</code>\n` +
+            `📞 شماره: ${user.phone}\n` +
+            `🪙 توکن: ${tokensToWithdraw}\n` +
+            `💵 مبلغ: ${amount.toLocaleString()} ریال\n` +
+            `🏦 شبا: <code>${iban}</code>`
+        );
+      }
     } catch {}
     return;
   }
@@ -442,7 +455,6 @@ async function handleMessage(env, db, msg) {
     return;
   }
 
-  // ---- دستورات و دکمه‌ها ----
   if (text === "/help" || text === "❓ راهنما") {
     await sendMessage(
       env,
@@ -556,7 +568,6 @@ async function handleMessage(env, db, msg) {
     return;
   }
 
-  // ---- اگر در بازی فعال است، پیام = سوال از AI ----
   const activeGame = await db
     .prepare(
       "SELECT * FROM games WHERE bale_user_id = ? AND status = 'active'"
@@ -586,7 +597,6 @@ async function handleMessage(env, db, msg) {
     return;
   }
 
-  // ---- پیش‌فرض ----
   await showMainMenu(env, chatId, user);
 }
 
@@ -599,12 +609,10 @@ async function handleCallback(env, db, cb) {
   const messageId = cb.message?.message_id;
   const data = cb.data || "";
 
-  // پاسخ به callback فقط یک بار در ابتدا (رفع باگ ۱)
   await answerCallback(env, cb.id);
 
   if (!chatId) return;
 
-  // ---- منوی اصلی ----
   if (data === "menu") {
     const user = await getUser(db, userId);
     if (user && user.phone) {
@@ -621,19 +629,12 @@ async function handleCallback(env, db, cb) {
     return;
   }
 
-  // ---- حرکت در بازی ----
   if (data.startsWith("mv_")) {
     const parts = data.split("_");
     const gameId = parseInt(parts[1]);
     const cellIdx = parseInt(parts[2]);
 
-    // رفع باگ ۱۲: اعتبارسنجی
-    if (
-      isNaN(gameId) ||
-      isNaN(cellIdx) ||
-      cellIdx < 0 ||
-      cellIdx > 8
-    ) {
+    if (isNaN(gameId) || isNaN(cellIdx) || cellIdx < 0 || cellIdx > 8) {
       return;
     }
 
@@ -732,10 +733,8 @@ async function handleCallback(env, db, cb) {
     return;
   }
 
-  // ---- Callback های پنل ادمین ----
   if (data.startsWith("adm_")) {
     if (!env.ADMIN_USER_ID || userId !== String(env.ADMIN_USER_ID)) {
-      // answerCallback قبلاً صدا زده شده — نیازی به صدا زدن دوباره نیست
       return;
     }
     await handleAdminCallback(env, db, chatId, messageId, data);
@@ -744,7 +743,47 @@ async function handleCallback(env, db, cb) {
 }
 
 // ============================================================
-//  پرداخت موفق
+//  پردازش پیش‌پرداخت (pre_checkout_query) — الزامی برای Bale
+// ============================================================
+async function handlePreCheckoutQuery(env, db, q) {
+  const userId = String(q.from.id);
+  console.log(`Pre-checkout from ${userId}, amount=${q.total_amount}, currency=${q.currency}`);
+  try {
+    let payload = {};
+    try {
+      payload = JSON.parse(q.invoice_payload || "{}");
+    } catch {}
+
+    const expectedTokens = Number(payload.tokens) || PURCHASE_TOKENS;
+    // اعتبارسنجی دقیق‌تر: مبلغ و ارز و تطابق توکن
+    if (
+      q.currency !== "IRR" ||
+      Number(q.total_amount) !== PURCHASE_AMOUNT_IRR ||
+      expectedTokens !== PURCHASE_TOKENS
+    ) {
+      await baleRequest(env, "answerPreCheckoutQuery", {
+        pre_checkout_query_id: q.id,
+        ok: false,
+        error_message: "مبلغ یا ارز پرداخت نامعتبر است.",
+      });
+      return;
+    }
+    await baleRequest(env, "answerPreCheckoutQuery", {
+      pre_checkout_query_id: q.id,
+      ok: true,
+    });
+  } catch (e) {
+    console.error("pre_checkout error:", e?.message || e);
+    await baleRequest(env, "answerPreCheckoutQuery", {
+      pre_checkout_query_id: q.id,
+      ok: false,
+      error_message: "خطای موقت. لطفاً دوباره تلاش کنید.",
+    });
+  }
+}
+
+// ============================================================
+//  پرداخت موفق (successful_payment)
 // ============================================================
 async function handleSuccessfulPayment(env, db, msg) {
   const payment = msg.successful_payment;
@@ -759,18 +798,26 @@ async function handleSuccessfulPayment(env, db, msg) {
   const tokensToAdd = Number(payload.tokens) || PURCHASE_TOKENS;
   const totalAmount = Number(payment.total_amount) || 0;
 
+  // جلوگیری از ثبت تکراری بر اساس charge_id
+  const chargeId = payment.telegram_payment_charge_id || payment.provider_payment_charge_id || null;
+  if (chargeId) {
+    const dup = await db
+      .prepare("SELECT id FROM transactions WHERE reference_id = ? LIMIT 1")
+      .bind(chargeId)
+      .first();
+    if (dup) {
+      console.warn("Duplicate successful_payment ignored:", chargeId);
+      return;
+    }
+  }
+
   await addTokens(db, userId, tokensToAdd);
   await db
     .prepare(
       `INSERT INTO transactions (bale_user_id, type, amount, tokens, status, reference_id)
        VALUES (?, 'purchase', ?, ?, 'completed', ?)`
     )
-    .bind(
-      userId,
-      totalAmount,
-      tokensToAdd,
-      payment.telegram_payment_charge_id || null
-    )
+    .bind(userId, totalAmount, tokensToAdd, chargeId)
     .run();
 
   const freshUser = await getUser(db, userId);
@@ -1434,16 +1481,18 @@ async function handleAdminCallback(env, db, chatId, messageId, data) {
 }
 
 // ============================================================
-//  نقطه ورود Worker — با امنیت Webhook + Cron
+//  نقطه ورود Worker — با امنیت Webhook + Cron + پشتیبانی پرداخت
 // ============================================================
 export default {
   async fetch(request, env) {
-    // ---- ۱) بررسی Secret Token ----
+    const reqId = Math.random().toString(36).slice(2, 8);
+
     if (env.WEBHOOK_SECRET) {
-      const secretHeader = request.headers.get(
-        "X-Telegram-Bot-Api-Secret-Token"
-      );
+      const secretHeader = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
       if (secretHeader !== env.WEBHOOK_SECRET) {
+        console.warn(
+          `[${reqId}] Unauthorized webhook request. Header present: ${!!secretHeader}, Header length: ${secretHeader?.length || 0}, Expected length: ${env.WEBHOOK_SECRET.length}`
+        );
         return new Response("Unauthorized", { status: 401 });
       }
     }
@@ -1452,43 +1501,54 @@ export default {
       return new Response("🚀 Bale Puzzle Bot is running.", { status: 200 });
     }
 
-    // رفع باگ ۱۰: هشدار اگر ادمین تنظیم نشده
     if (!env.ADMIN_USER_ID) {
       console.warn("ADMIN_USER_ID is not set — admin panel is disabled");
+    }
+    if (!env.BALE_TOKEN) {
+      console.error("BALE_TOKEN is missing — bot cannot send replies");
     }
 
     try {
       const update = await request.json();
+      console.log(
+        `[${reqId}] Incoming update:`,
+        update.update_id || "no-id",
+        update.message
+          ? "message"
+          : update.callback_query
+          ? "callback"
+          : update.pre_checkout_query
+          ? "pre_checkout"
+          : "other"
+      );
+
       const db = env.DB;
+
+      if (update.pre_checkout_query) {
+        await handlePreCheckoutQuery(env, db, update.pre_checkout_query);
+        return new Response("OK", { status: 200 });
+      }
 
       if (update.message) {
         const msg = update.message;
 
         if (msg.successful_payment) {
           await handleSuccessfulPayment(env, db, msg);
-          return new Response("OK");
+          return new Response("OK", { status: 200 });
         }
 
         await handleMessage(env, db, msg);
       } else if (update.callback_query) {
         await handleCallback(env, db, update.callback_query);
-      } else if (update.pre_checkout_query) {
-        await baleRequest(env, "answerPreCheckoutQuery", {
-          pre_checkout_query_id: update.pre_checkout_query.id,
-          ok: true,
-        });
       }
 
       return new Response("OK", { status: 200 });
     } catch (err) {
-      console.error("Error:", err?.stack || err);
+      console.error(`[${reqId}] Handler error:`, err?.stack || err);
       return new Response("Error", { status: 500 });
     }
   },
 
-  // ============================================================
-  //  Cron: هر دقیقه بازی‌های منقضی را expire کن
-  // ============================================================
   async scheduled(event, env, ctx) {
     try {
       const db = env.DB;
