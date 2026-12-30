@@ -5,12 +5,12 @@ compatibility_date = "2026-01-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "bale-puzzle-db"
-database_id = "YOUR_D1_DATABASE_ID"
+database_id = "f869b0ad-42bd-4572-85e1-cea12c5e036d"
 
 [vars]
 BALE_API_BASE = "https://tapi.bale.ai"
 DEEPSEEK_API_BASE = "https://api.deepseek.com"
-ADMIN_USER_ID = "YOUR_BALE_USER_ID"
+ADMIN_USER_ID = "952414923"
 
 [triggers]
 crons = ["* * * * *"]
