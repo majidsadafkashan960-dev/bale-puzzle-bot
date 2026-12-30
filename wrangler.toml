@@ -1,0 +1,16 @@
+name = "bale-puzzle-bot"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "bale-puzzle-db"
+database_id = "YOUR_D1_DATABASE_ID"
+
+[vars]
+BALE_API_BASE = "https://tapi.bale.ai"
+DEEPSEEK_API_BASE = "https://api.deepseek.com"
+ADMIN_USER_ID = "YOUR_BALE_USER_ID"
+
+[triggers]
+crons = ["* * * * *"]
