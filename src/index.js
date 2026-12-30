@@ -4,7 +4,7 @@
 //  + پنل ادمین کامل با صفحه‌بندی
 //  + Cron انقضای خودکار بازی‌ها
 //  + امنیت Webhook با Secret Token
-//  + پشتیبانی کامل کیف پول و پرداخت بله (sendInvoice + pre_checkout_query + successful_payment)
+//  + پشتیبانی کیف پول و پرداخت بله (با BALE_PROVIDER_TOKEN اختیاری)
 //  Cloudflare Workers + D1
 // ============================================================
 
@@ -515,6 +515,9 @@ async function handleMessage(env, db, msg) {
   }
 
   if (text === "/buy" || text === "🛒 خرید امتیاز") {
+    // provider_token: اگر BALE_PROVIDER_TOKEN ست شده باشد، از آن استفاده می‌کند؛
+    // در غیر این صورت خالی می‌ماند (سازگار با کیف پول داخلی بله)
+    const providerToken = env.BALE_PROVIDER_TOKEN || "";
     await baleRequest(env, "sendInvoice", {
       chat_id: chatId,
       title: `خرید ${PURCHASE_TOKENS} توکن`,
@@ -524,7 +527,7 @@ async function handleMessage(env, db, msg) {
         type: "token_purchase",
         tokens: PURCHASE_TOKENS,
       }),
-      provider_token: "",
+      provider_token: providerToken,
       currency: "IRR",
       prices: [
         { label: `${PURCHASE_TOKENS} توکن`, amount: PURCHASE_AMOUNT_IRR },
@@ -755,7 +758,6 @@ async function handlePreCheckoutQuery(env, db, q) {
     } catch {}
 
     const expectedTokens = Number(payload.tokens) || PURCHASE_TOKENS;
-    // اعتبارسنجی دقیق‌تر: مبلغ و ارز و تطابق توکن
     if (
       q.currency !== "IRR" ||
       Number(q.total_amount) !== PURCHASE_AMOUNT_IRR ||
@@ -798,8 +800,11 @@ async function handleSuccessfulPayment(env, db, msg) {
   const tokensToAdd = Number(payload.tokens) || PURCHASE_TOKENS;
   const totalAmount = Number(payment.total_amount) || 0;
 
-  // جلوگیری از ثبت تکراری بر اساس charge_id
-  const chargeId = payment.telegram_payment_charge_id || payment.provider_payment_charge_id || null;
+  const chargeId =
+    payment.telegram_payment_charge_id ||
+    payment.provider_payment_charge_id ||
+    null;
+
   if (chargeId) {
     const dup = await db
       .prepare("SELECT id FROM transactions WHERE reference_id = ? LIMIT 1")
@@ -1481,7 +1486,7 @@ async function handleAdminCallback(env, db, chatId, messageId, data) {
 }
 
 // ============================================================
-//  نقطه ورود Worker — با امنیت Webhook + Cron + پشتیبانی پرداخت
+//  نقطه ورود Worker
 // ============================================================
 export default {
   async fetch(request, env) {
@@ -1491,7 +1496,7 @@ export default {
       const secretHeader = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
       if (secretHeader !== env.WEBHOOK_SECRET) {
         console.warn(
-          `[${reqId}] Unauthorized webhook request. Header present: ${!!secretHeader}, Header length: ${secretHeader?.length || 0}, Expected length: ${env.WEBHOOK_SECRET.length}`
+          `[${reqId}] Unauthorized webhook. Header present: ${!!secretHeader}, Header length: ${secretHeader?.length || 0}, Expected length: ${env.WEBHOOK_SECRET.length}`
         );
         return new Response("Unauthorized", { status: 401 });
       }
